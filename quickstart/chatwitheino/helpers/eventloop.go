@@ -51,6 +51,29 @@ func PrintAndCollect[M adk.MessageType](
 	events *adk.AsyncIterator[*adk.TypedAgentEvent[M]],
 	opts PrintOptions,
 ) (PrintResult, error) {
+	return printAndCollect(events, opts, nil)
+}
+
+// PrintAndCollectMessages prints agent events and returns the complete messages
+// in event order. Streaming chunks are merged before a message is collected.
+func PrintAndCollectMessages[M adk.MessageType](
+	events *adk.AsyncIterator[*adk.TypedAgentEvent[M]],
+	opts PrintOptions,
+) ([]M, error) {
+	var messages []M
+	if _, err := printAndCollect(events, opts, func(msg M) {
+		messages = append(messages, msg)
+	}); err != nil {
+		return nil, err
+	}
+	return messages, nil
+}
+
+func printAndCollect[M adk.MessageType](
+	events *adk.AsyncIterator[*adk.TypedAgentEvent[M]],
+	opts PrintOptions,
+	collect func(M),
+) (PrintResult, error) {
 	out := opts.Out
 	if out == nil {
 		out = os.Stdout
@@ -89,7 +112,11 @@ func PrintAndCollect[M adk.MessageType](
 		}
 
 		mv := event.Output.MessageOutput
-		if msgops.VariantIsToolResult(mv) {
+		toolResult := msgops.VariantIsToolResult(mv)
+		if toolResult && (!mv.IsStreaming || collect == nil) {
+			if collect != nil && !msgops.IsNil(mv.Message) {
+				collect(mv.Message)
+			}
 			content, _, _ := msgops.DrainToolResult(mv)
 			if opts.ShowToolResults {
 				fmt.Fprintf(out, "[tool result] %s\n", Truncate(content, toolResultMaxLen))
@@ -98,8 +125,12 @@ func PrintAndCollect[M adk.MessageType](
 		}
 
 		if mv.IsStreaming {
+			if mv.MessageStream == nil {
+				continue
+			}
 			mv.MessageStream.SetAutomaticClose()
 			var accumulatedToolCalls []msgops.ToolCall
+			var chunks []M
 			streamPrefix := sb.String()
 			streamWillRetry := false
 			for {
@@ -120,17 +151,41 @@ func PrintAndCollect[M adk.MessageType](
 				if msgops.IsNil(frame) {
 					continue
 				}
+				if collect != nil {
+					chunks = append(chunks, frame)
+				}
+				if toolResult {
+					continue
+				}
 				if text := msgops.AssistantDeltaText(frame); text != "" {
 					sb.WriteString(text)
 					fmt.Fprint(out, text)
 				}
-				if opts.ShowToolCalls {
+				if opts.ShowToolCalls && collect == nil {
 					if calls := msgops.ToolCalls(frame); len(calls) > 0 {
 						accumulatedToolCalls = append(accumulatedToolCalls, calls...)
 					}
 				}
 			}
 			if streamWillRetry {
+				continue
+			}
+			if len(chunks) > 0 {
+				msg, err := msgops.ConcatChunks(chunks)
+				if err != nil {
+					return PrintResult{}, fmt.Errorf("merge agent message stream: %w", err)
+				}
+				if msgops.HasContent(msg) || toolResult {
+					collect(msg)
+				}
+				if toolResult && opts.ShowToolResults {
+					fmt.Fprintf(out, "[tool result] %s\n", Truncate(msgops.Text(msg), toolResultMaxLen))
+				}
+				if opts.ShowToolCalls && !toolResult {
+					accumulatedToolCalls = msgops.ToolCalls(msg)
+				}
+			}
+			if toolResult {
 				continue
 			}
 			if opts.ShowToolCalls {
@@ -146,6 +201,9 @@ func PrintAndCollect[M adk.MessageType](
 
 		if msgops.IsNil(mv.Message) {
 			continue
+		}
+		if collect != nil && msgops.HasContent(mv.Message) {
+			collect(mv.Message)
 		}
 		content := msgops.AssistantText(mv.Message)
 		sb.WriteString(content)
