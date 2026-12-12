@@ -18,8 +18,11 @@ package mem
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,15 +83,26 @@ func (s *Session[M]) GetMsgIdx() int {
 
 // Append adds a message to memory and persists it to disk.
 func (s *Session[M]) Append(msg M) error {
+	return s.AppendMessages(msg)
+}
+
+// AppendMessages persists a batch in order before adding it to memory.
+func (s *Session[M]) AppendMessages(messages ...M) error {
+	if len(messages) == 0 {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	msg = msgops.NormalizeForSession(msg)
-	s.messages = append(s.messages, msg)
-
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return err
+	var data bytes.Buffer
+	encoder := json.NewEncoder(&data)
+	normalized := make([]M, 0, len(messages))
+	for _, msg := range messages {
+		msg = msgops.NormalizeForSession(msg)
+		if err := encoder.Encode(msg); err != nil {
+			return err
+		}
+		normalized = append(normalized, msg)
 	}
 
 	f, err := os.OpenFile(s.filePath, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -97,8 +111,18 @@ func (s *Session[M]) Append(msg M) error {
 	}
 	defer f.Close()
 
-	_, err = fmt.Fprintf(f, "%s\n", data)
-	return err
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if n, err := f.Write(data.Bytes()); err != nil {
+		if n > 0 {
+			return errors.Join(err, f.Truncate(info.Size()))
+		}
+		return err
+	}
+	s.messages = append(s.messages, normalized...)
+	return nil
 }
 
 // GetMessages returns a snapshot of all messages.
@@ -262,14 +286,18 @@ func loadSession[M adk.MessageType](filePath string) (*Session[M], error) {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
+	reader := bufio.NewReader(f)
 
 	// First line: header
-	if !scanner.Scan() {
+	line, readErr := reader.ReadBytes('\n')
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return nil, readErr
+	}
+	if len(line) == 0 {
 		return nil, fmt.Errorf("empty session file: %s", filePath)
 	}
 	var header sessionHeader
-	if err := json.Unmarshal(scanner.Bytes(), &header); err != nil {
+	if err := json.Unmarshal(line, &header); err != nil {
 		return nil, fmt.Errorf("bad session header in %s: %w", filePath, err)
 	}
 	if err := msgops.ValidateKind(header.MessageKind, msgops.KindOf[M](), true); err != nil {
@@ -284,17 +312,16 @@ func loadSession[M adk.MessageType](filePath string) (*Session[M], error) {
 	}
 
 	// Remaining lines: messages
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return sess, readErr
 		}
-		msg, err := msgops.UnmarshalMessage[M]([]byte(line))
-		if err != nil {
-			continue // skip malformed lines
+		if msg, err := msgops.UnmarshalMessage[M](line); err == nil {
+			sess.messages = append(sess.messages, msgops.NormalizeForSession(msg))
 		}
-		sess.messages = append(sess.messages, msgops.NormalizeForSession(msg))
+		if errors.Is(readErr, io.EOF) {
+			return sess, nil
+		}
 	}
-
-	return sess, scanner.Err()
 }
