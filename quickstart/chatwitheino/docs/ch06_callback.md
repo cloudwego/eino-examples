@@ -38,15 +38,36 @@ export COZELOOP_API_TOKEN=your_token
 go run ./cmd/ch06
 ```
 
-输出示例：
+## 离线查看每次模型调用的消息角色
+
+想知道一次 `runner.Run` 里模型实际收到了哪些消息，可以单独运行[流式追踪示例](../../../adk/intro/streaming-trace/main.go)。它使用 `adk.NewRunner`、`*schema.Message`、模拟模型和本地工具。依赖就绪后无需联网，也无需配置模型或 CozeLoop。
+
+在 **eino-examples 仓库根目录**执行下列命令。
+
+```bash
+go run ./adk/intro/streaming-trace
+```
 
 ```text
-[trace] starting session: 083d16da-6b13-4fe6-afb0-c45d8f490ce1
-you> 你好
-[trace] chat_model_generate: model=gpt-4.1-mini tokens=150
-[trace] tool_call: name=list_files duration=23ms
-[assistant] 你好！有什么我可以帮助你的吗？
+Model input 1:
+  system
+  user
+Model input 2:
+  system
+  user
+  assistant call=double id=call_1
+  tool result_for=call_1
+Runner output:
+  assistant call=double id=call_1
+  tool result_for=call_1
+  assistant
 ```
+
+- **Model input** 来自通过 `adk.WithCallbacks` 绑定到本次运行的 ChatModel `OnStart` 回调。第一次调用时，Agent 将 `Instruction` 作为 `system` 放在用户消息前。第二次调用时，`input.Messages` 还包含助手发起的工具调用和工具返回的结果。`ToolCallID` 与 `ToolCalls` 中的 `ID` 对应。
+- **Runner output** 按事件顺序单独列出。工具执行后，模型再次接收上述历史并给出最终回复。仅遍历输出事件看不到最初的 `system` 和 `user`。
+- **流式处理** 时，同一次调用的参数可能分散在多个片段中。示例对每个消息事件调用一次 `GetMessage()`，由它读完并关闭流，按 `Index` 合并工具调用片段、拼接文本。不要再读取同一条流。
+
+示例只打印角色、模拟工具名和合成调用 ID，省略消息正文、工具参数和返回值。接入真实模型时也要检查名称和 ID 是否需要脱敏。
 
 ## 从黑盒到白盒：为什么需要 Callback
 
