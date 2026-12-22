@@ -150,25 +150,10 @@ Always use absolute paths when calling filesystem tools.`, projectRoot, projectR
 			break
 		}
 
-		userMsg := msgops.NewUser[M](line)
-		if err := session.Append(userMsg); err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-
-		history := session.GetMessages()
-		events := runner.Run(ctx, msgops.NormalizeMessagesForModelInput(history))
-		result, err := helpers.PrintAndCollect[M](events, helpers.PrintOptions{
+		if err := runTurn(ctx, runner, session, line, helpers.PrintOptions{
 			ShowToolCalls:   true,
 			ShowToolResults: true,
-		})
-		if err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-
-		assistantMsg := msgops.NewAssistant[M](result.AssistantText, nil)
-		if err := session.Append(assistantMsg); err != nil {
+		}); err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -181,4 +166,15 @@ Always use absolute paths when calling filesystem tools.`, projectRoot, projectR
 
 	fmt.Printf("\nSession saved: %s\n", sessionID)
 	fmt.Printf("Resume with: go run ./cmd/ch04 --session %s\n", sessionID)
+}
+
+func runTurn[M adk.MessageType](ctx context.Context, runner *adk.TypedRunner[M], session *mem.Session[M], text string, opts helpers.PrintOptions) error {
+	user := msgops.NewUser[M](text)
+	history := append(session.GetMessages(), user)
+	events := runner.Run(ctx, msgops.NormalizeMessagesForModelInput(history))
+	messages, err := helpers.PrintAndCollectMessages(events, opts)
+	if err != nil {
+		return err
+	}
+	return session.AppendMessages(append([]M{user}, messages...)...)
 }
